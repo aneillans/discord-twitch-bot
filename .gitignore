@@ -1,0 +1,8 @@
+logs/
+node_modules/
+.env
+*.log
+*.log.gz
+.DS_Store
+Thumbs.db
+.vscode/settings.json
