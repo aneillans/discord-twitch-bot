@@ -5,20 +5,42 @@ class ScheduleSyncService {
     constructor(discordService, twitchService) {
         this.discordService = discordService;
         this.twitchService = twitchService;
-        this.eventMapping = new Map(); // Maps Twitch segment IDs to Discord event IDs
+        // Separate mapping for each guild-channel pair: guildId-channelName -> Map(twitchId -> discordEventId)
+        this.eventMappings = new Map();
     }
 
-    async syncSchedule() {
+    async syncAllSchedules() {
         try {
-            logger.info('Starting schedule sync...');
+            logger.info('Starting multi-channel schedule sync...');
             
-            // Get current data from both services
-            const [twitchSchedule, discordEvents] = await Promise.all([
-                this.twitchService.getFormattedSchedule(),
-                this.discordService.getScheduledEvents()
-            ]);
+            // Get all Twitch schedules
+            const allSchedules = await this.twitchService.getAllSchedules();
+            
+            // Process each guild-channel pair independently
+            for (const pair of config.guildChannelPairs) {
+                try {
+                    await this.syncScheduleForPair(pair, allSchedules.get(pair.channelName) || []);
+                } catch (error) {
+                    logger.error(`Failed to sync schedule for ${pair.name}:`, error);
+                    // Continue with other pairs even if one fails
+                }
+            }
+            
+            logger.info('Multi-channel schedule sync completed successfully');
+        } catch (error) {
+            logger.error('Multi-channel schedule sync failed:', error);
+            throw error;
+        }
+    }
 
-            logger.info(`Found ${twitchSchedule.length} Twitch schedule segments and ${discordEvents.size} Discord events`);
+    async syncScheduleForPair(pair, twitchSchedule) {
+        try {
+            logger.info(`Syncing schedule for ${pair.name} (Guild: ${pair.guildId}, Channel: ${pair.channelName})`);
+            
+            // Get Discord events for this specific guild (bot-created only)
+            const discordEvents = await this.discordService.getBotCreatedEvents(pair.guildId);
+            
+            logger.info(`Found ${twitchSchedule.length} Twitch schedule segments and ${discordEvents.size} bot-created Discord events for ${pair.name}`);
 
             // Filter out cancelled events and events in the past
             const activeTwitchEvents = twitchSchedule.filter(segment => {
@@ -26,37 +48,45 @@ class ScheduleSyncService {
                 return !segment.canceledUntil && segment.startTime > now;
             });
 
-            // Build mapping of existing events
-            await this.buildEventMapping(discordEvents);
+            // Build/get mapping for this pair
+            const pairKey = `${pair.guildId}-${pair.channelName}`;
+            await this.buildEventMappingForPair(pairKey, discordEvents);
 
-            // Process each Twitch schedule segment
+            // Process each Twitch schedule segment for this pair
             for (const twitchEvent of activeTwitchEvents) {
-                await this.processTwitchEvent(twitchEvent, discordEvents);
+                await this.processTwitchEventForPair(pair, twitchEvent, discordEvents);
             }
 
-            // Remove Discord events that no longer exist in Twitch schedule
-            await this.removeObsoleteEvents(activeTwitchEvents, discordEvents);
+            // Remove Discord events that no longer exist in Twitch schedule for this pair
+            await this.removeObsoleteEventsForPair(pair, activeTwitchEvents, discordEvents);
 
-            logger.info('Schedule sync completed successfully');
+            logger.info(`Schedule sync completed successfully for ${pair.name}`);
         } catch (error) {
-            logger.error('Schedule sync failed:', error);
+            logger.error(`Schedule sync failed for ${pair.name}:`, error);
             throw error;
         }
     }
 
-    async buildEventMapping(discordEvents) {
+    async buildEventMappingForPair(pairKey, discordEvents) {
+        if (!this.eventMappings.has(pairKey)) {
+            this.eventMappings.set(pairKey, new Map());
+        }
+        
+        const mapping = this.eventMappings.get(pairKey);
+        mapping.clear(); // Clear and rebuild each time
+        
         for (const [eventId, discordEvent] of discordEvents) {
             // Look for Twitch segment ID in the event description
             const description = discordEvent.description || '';
             const twitchIdMatch = description.match(/Twitch ID: (\w+={0,2})/);
             if (twitchIdMatch) {
                 const normalizedTwitchId = this.normalizeTwitchId(twitchIdMatch[1]);
-                this.eventMapping.set(normalizedTwitchId, eventId);
-                logger.info(`Found mapping: Twitch ID ${normalizedTwitchId} -> Discord Event ${eventId}`);
+                mapping.set(normalizedTwitchId, eventId);
+                logger.info(`Found mapping for ${pairKey}: Twitch ID ${normalizedTwitchId} -> Discord Event ${eventId}`);
             }
         }
         
-        logger.info(`Built ${this.eventMapping.size} event mappings`);
+        logger.info(`Built ${mapping.size} event mappings for ${pairKey}`);
     }
 
     normalizeTwitchId(id) {
@@ -64,30 +94,33 @@ class ScheduleSyncService {
         return id.replace(/=+$/, '');
     }
 
-    async processTwitchEvent(twitchEvent, discordEvents) {
+    async processTwitchEventForPair(pair, twitchEvent, discordEvents) {
         try {
+            const pairKey = `${pair.guildId}-${pair.channelName}`;
+            const mapping = this.eventMappings.get(pairKey);
             const normalizedTwitchId = this.normalizeTwitchId(twitchEvent.id);
-            let existingEventId = this.eventMapping.get(normalizedTwitchId);
+            
+            let existingEventId = mapping.get(normalizedTwitchId);
 
             // If no mapping found by Twitch ID, try to find by title and time (fallback for existing events)
             if (!existingEventId) {
                 existingEventId = this.findEventByTitleAndTime(twitchEvent, discordEvents);
                 if (existingEventId) {
-                    logger.info(`Found existing event by title/time matching: ${twitchEvent.title}`);
+                    logger.info(`Found existing event by title/time matching for ${pair.name}: ${twitchEvent.title}`);
                     // Store this mapping for future use
-                    this.eventMapping.set(normalizedTwitchId, existingEventId);
+                    mapping.set(normalizedTwitchId, existingEventId);
                 }
             }
 
             if (existingEventId && discordEvents.has(existingEventId)) {
                 // Update existing event
-                await this.updateExistingEvent(existingEventId, twitchEvent, discordEvents.get(existingEventId));
+                await this.updateExistingEventForPair(pair, existingEventId, twitchEvent, discordEvents.get(existingEventId));
             } else {
                 // Create new event
-                await this.createNewEvent(twitchEvent);
+                await this.createNewEventForPair(pair, twitchEvent);
             }
         } catch (error) {
-            logger.error(`Failed to process Twitch event ${twitchEvent.id}:`, error);
+            logger.error(`Failed to process Twitch event ${twitchEvent.id} for ${pair.name}:`, error);
         }
     }
 
@@ -96,11 +129,6 @@ class ScheduleSyncService {
         const twitchStartTime = twitchEvent.startTime.getTime();
 
         for (const [eventId, discordEvent] of discordEvents) {
-            // Skip events that already have a Twitch ID mapping
-            if (Array.from(this.eventMapping.values()).includes(eventId)) {
-                continue;
-            }
-
             const discordStartTime = new Date(discordEvent.scheduledStartTimestamp).getTime();
             const timeDiff = Math.abs(twitchStartTime - discordStartTime);
 
@@ -113,32 +141,34 @@ class ScheduleSyncService {
         return null;
     }
 
-    async createNewEvent(twitchEvent) {
+    async createNewEventForPair(pair, twitchEvent) {
         try {
             const eventData = this.createEventData(twitchEvent);
-            const discordEvent = await this.discordService.createScheduledEvent(eventData);
+            const discordEvent = await this.discordService.createScheduledEvent(pair.guildId, eventData);
             
             // Store the mapping with normalized ID
+            const pairKey = `${pair.guildId}-${pair.channelName}`;
+            const mapping = this.eventMappings.get(pairKey);
             const normalizedTwitchId = this.normalizeTwitchId(twitchEvent.id);
-            this.eventMapping.set(normalizedTwitchId, discordEvent.id);
+            mapping.set(normalizedTwitchId, discordEvent.id);
             
-            logger.info(`Created new Discord event for Twitch segment: ${twitchEvent.title}`);
+            logger.info(`Created new Discord event for ${pair.name}: ${twitchEvent.title}`);
         } catch (error) {
-            logger.error(`Failed to create Discord event for ${twitchEvent.title}:`, error);
+            logger.error(`Failed to create Discord event for ${pair.name} - ${twitchEvent.title}:`, error);
         }
     }
 
-    async updateExistingEvent(discordEventId, twitchEvent, discordEvent) {
+    async updateExistingEventForPair(pair, discordEventId, twitchEvent, discordEvent) {
         try {
             const eventData = this.createEventData(twitchEvent);
             
             // Check if update is needed
             if (this.needsUpdate(twitchEvent, discordEvent)) {
-                await this.discordService.updateScheduledEvent(discordEventId, eventData);
-                logger.info(`Updated Discord event for Twitch segment: ${twitchEvent.title}`);
+                await this.discordService.updateScheduledEvent(pair.guildId, discordEventId, eventData);
+                logger.info(`Updated Discord event for ${pair.name}: ${twitchEvent.title}`);
             }
         } catch (error) {
-            logger.error(`Failed to update Discord event ${discordEventId}:`, error);
+            logger.error(`Failed to update Discord event ${discordEventId} for ${pair.name}:`, error);
         }
     }
 
@@ -158,19 +188,24 @@ class ScheduleSyncService {
         );
     }
 
-    async removeObsoleteEvents(activeTwitchEvents, discordEvents) {
+    async removeObsoleteEventsForPair(pair, activeTwitchEvents, discordEvents) {
         // Normalize all active Twitch IDs for comparison
         const activeTwitchIds = new Set(activeTwitchEvents.map(event => this.normalizeTwitchId(event.id)));
+        
+        const pairKey = `${pair.guildId}-${pair.channelName}`;
+        const mapping = this.eventMappings.get(pairKey);
 
-        for (const [twitchId, discordEventId] of this.eventMapping) {
+        for (const [twitchId, discordEventId] of mapping) {
             if (!activeTwitchIds.has(twitchId) && discordEvents.has(discordEventId)) {
                 try {
-                    logger.info(`Removing obsolete event: Twitch stream no longer exists`);
-                    await this.discordService.deleteScheduledEvent(discordEventId);
-                    this.eventMapping.delete(twitchId);
-                    logger.info(`Removed obsolete Discord event: ${discordEvents.get(discordEventId).name}`);
+                    logger.info(`Removing obsolete event for ${pair.name}: Twitch stream no longer exists`);
+                    const deleted = await this.discordService.deleteScheduledEvent(pair.guildId, discordEventId);
+                    if (deleted) {
+                        mapping.delete(twitchId);
+                        logger.info(`Removed obsolete Discord event for ${pair.name}: ${discordEvents.get(discordEventId).name}`);
+                    }
                 } catch (error) {
-                    logger.error(`Failed to remove Discord event ${discordEventId}:`, error);
+                    logger.error(`Failed to remove Discord event ${discordEventId} for ${pair.name}:`, error);
                 }
             }
         }
@@ -184,7 +219,7 @@ class ScheduleSyncService {
             description: this.formatEventDescription(twitchEvent),
             scheduledStartTime: twitchEvent.startTime,
             scheduledEndTime: endTime,
-            location: `https://twitch.tv/${config.twitch.channelName}`
+            location: `https://twitch.tv/${twitchEvent.channelName}`
         };
     }
 
@@ -209,10 +244,15 @@ class ScheduleSyncService {
             description += `⏰ **End Time:** <t:${Math.floor(twitchEvent.endTime.getTime() / 1000)}:F>\n`;
         }
         
-        description += `\n🔗 **Watch:** https://twitch.tv/${config.twitch.channelName}\n`;
+        description += `\n🔗 **Watch:** https://twitch.tv/${twitchEvent.channelName}\n`;
         description += `\n*Twitch ID: ${this.normalizeTwitchId(twitchEvent.id)}*`;
         
         return description;
+    }
+
+    // Legacy method for backward compatibility - now delegates to the new multi-channel sync
+    async syncSchedule() {
+        return this.syncAllSchedules();
     }
 }
 
