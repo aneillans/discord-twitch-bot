@@ -30,8 +30,8 @@ class StreamBot {
             await new Promise(resolve => setTimeout(resolve, 2000));
 
             // Perform initial sync
-            logger.info('Performing initial schedule sync...');
-            await this.scheduleSyncService.syncSchedule();
+            logger.info('Performing initial schedule sync for all configured guild-channel pairs...');
+            await this.scheduleSyncService.syncAllSchedules();
 
             // Setup periodic sync
             this.setupPeriodicSync();
@@ -39,7 +39,7 @@ class StreamBot {
             // Setup graceful shutdown
             this.setupGracefulShutdown();
 
-            logger.info(`Bot started successfully! Syncing every ${config.bot.syncIntervalMinutes} minutes.`);
+            logger.info(`Bot started successfully! Syncing ${config.guildChannelPairs.length} guild-channel pairs every ${config.bot.syncIntervalMinutes} minutes.`);
         } catch (error) {
             logger.error('Failed to start bot:', error);
             process.exit(1);
@@ -54,8 +54,8 @@ class StreamBot {
             if (this.isShuttingDown) return;
             
             try {
-                logger.info('Running scheduled sync...');
-                await this.scheduleSyncService.syncSchedule();
+                logger.info('Running scheduled sync for all guild-channel pairs...');
+                await this.scheduleSyncService.syncAllSchedules();
             } catch (error) {
                 logger.error('Scheduled sync failed:', error);
             }
@@ -107,8 +107,8 @@ class StreamBot {
 
     async manualSync() {
         try {
-            logger.info('Running manual sync...');
-            await this.scheduleSyncService.syncSchedule();
+            logger.info('Running manual sync for all guild-channel pairs...');
+            await this.scheduleSyncService.syncAllSchedules();
             logger.info('Manual sync completed');
         } catch (error) {
             logger.error('Manual sync failed:', error);
